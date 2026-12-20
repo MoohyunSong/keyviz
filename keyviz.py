@@ -133,8 +133,23 @@ def foreground():
     return hwnd, exe, buf.value
 
 
+class GUITHREADINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wt.DWORD), ("flags", wt.DWORD), ("hwndActive", wt.HWND), ("hwndFocus", wt.HWND),
+                ("hwndCapture", wt.HWND), ("hwndMenuOwner", wt.HWND), ("hwndMoveSize", wt.HWND),
+                ("hwndCaret", wt.HWND), ("rcCaret", wt.RECT)]
+
+
+user32.GetGUIThreadInfo.argtypes = [wt.DWORD, ctypes.POINTER(GUITHREADINFO)]
+
+
 def host_ime_korean(hwnd):
-    """호스트 창의 IME가 한글 모드인지. 알 수 없으면 None"""
+    """호스트 창의 IME가 한글 모드인지. 알 수 없으면 None
+    최상위 창이 아니라 '키보드 포커스를 가진 창'의 IME를 봐야 정확하다.
+    (최상위 창으로 조회하면 크롬/Electron 등에서 항상 영어로 나옴)"""
+    tid = user32.GetWindowThreadProcessId(hwnd, None)
+    gti = GUITHREADINFO(cbSize=ctypes.sizeof(GUITHREADINFO))
+    if tid and user32.GetGUIThreadInfo(tid, ctypes.byref(gti)) and gti.hwndFocus:
+        hwnd = gti.hwndFocus
     ime = imm32.ImmGetDefaultIMEWnd(hwnd)
     if not ime:
         return None
@@ -444,6 +459,9 @@ class KeyViz:
             self.ctx = ("host", exe)
             self._fg_hwnd = hwnd
             q = host_ime_korean(hwnd)
+            prev = self.ime_last.get(exe)
+            if q is not None and prev is not None and q != prev:
+                self.ime_ok[exe] = True       # 조회값이 바뀌는 게 보이면 믿을 수 있는 앱
             self.ime_last[exe] = q
             # 조회가 믿을 만하면(또는 아직 모르면) 그 값을 쓰고, 안 맞는 앱이면 직접 추적한 값을 유지
             if q is not None and self.ime_ok.get(exe) is not False:
@@ -479,7 +497,7 @@ class KeyViz:
                 self.ime_ok[name] = False     # 조회값이 안 바뀜 -> 이 앱은 직접 추적
             self.ime_last[name] = after
             self.update_badge()
-        self.root.after(300, verify)
+        self.root.after(400, verify)
 
     def update_badge(self):
         k = self.korean_active()
