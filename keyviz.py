@@ -18,9 +18,7 @@ import queue
 import time
 import tkinter as tk
 import tkinter.font as tkfont
-from ctypes import wintypes as wt
 
-from hangul import compose, key_to_jamo
 from keycapture import KeyCapture
 
 try:
@@ -31,7 +29,7 @@ except Exception:
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "keyviz.json")
 DEFAULTS = {
     "scale": 1.25, "x": 100, "y": 100, "topmost": True, "show_kb": True, "show_mouse": True,
-    "click_history": False, "vm_mode": "auto", "bg": "#111111", "accent": "#ffcc33",
+    "click_history": False, "bg": "#111111", "accent": "#ffcc33",
     "hold": 3.0, "fade": 2.0, "lines": 5, "shift_style": "mark",
 }
 
@@ -90,74 +88,9 @@ CLICK_NAMES = {"L": "좌클릭", "R": "우클릭", "M": "휠클릭", "X1": "뒤�
 
 KEY_BG, KEY_LINE, KEY_FG = "#2b2b2b", "#555555", "#dddddd"
 HIST_FG, BADGE_BG = "#ffffff", "#3a3a3a"
-FONT = "Segoe UI"   # 맑은 고딕은 \ 를 ₩ 로 그려서 Segoe UI 사용 (한글은 자동 대체 글꼴)
+FONT = "Segoe UI"   # 맑은 고딕은 백슬래시를 원화 기호로 그림
 
-# ---------------- 포그라운드 창 / IME ----------------
 user32 = ctypes.windll.user32
-kernel32 = ctypes.windll.kernel32
-imm32 = ctypes.windll.imm32
-user32.GetForegroundWindow.restype = wt.HWND
-user32.GetWindowTextW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
-user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
-user32.SendMessageTimeoutW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM, wt.UINT, wt.UINT,
-                                       ctypes.POINTER(ctypes.c_size_t)]
-user32.SendMessageTimeoutW.restype = ctypes.c_size_t
-imm32.ImmGetDefaultIMEWnd.argtypes = [wt.HWND]
-imm32.ImmGetDefaultIMEWnd.restype = wt.HWND
-kernel32.OpenProcess.restype = wt.HANDLE
-kernel32.QueryFullProcessImageNameW.argtypes = [wt.HANDLE, wt.DWORD, wt.LPWSTR, ctypes.POINTER(wt.DWORD)]
-kernel32.CloseHandle.argtypes = [wt.HANDLE]
-_exe_cache = {}
-
-
-def foreground():
-    """(hwnd, exe 이름(소문자), 창 제목)"""
-    hwnd = user32.GetForegroundWindow()
-    if not hwnd:
-        return None, "", ""
-    buf = ctypes.create_unicode_buffer(256)
-    user32.GetWindowTextW(hwnd, buf, 256)
-    pid = wt.DWORD()
-    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-    exe = _exe_cache.get(pid.value)
-    if exe is None:
-        exe = ""
-        h = kernel32.OpenProcess(0x1000, False, pid.value)  # PROCESS_QUERY_LIMITED_INFORMATION
-        if h:
-            n = wt.DWORD(512)
-            pbuf = ctypes.create_unicode_buffer(512)
-            if kernel32.QueryFullProcessImageNameW(h, 0, pbuf, ctypes.byref(n)):
-                exe = os.path.basename(pbuf.value).lower()
-            kernel32.CloseHandle(h)
-        _exe_cache[pid.value] = exe
-    return hwnd, exe, buf.value
-
-
-class GUITHREADINFO(ctypes.Structure):
-    _fields_ = [("cbSize", wt.DWORD), ("flags", wt.DWORD), ("hwndActive", wt.HWND), ("hwndFocus", wt.HWND),
-                ("hwndCapture", wt.HWND), ("hwndMenuOwner", wt.HWND), ("hwndMoveSize", wt.HWND),
-                ("hwndCaret", wt.HWND), ("rcCaret", wt.RECT)]
-
-
-user32.GetGUIThreadInfo.argtypes = [wt.DWORD, ctypes.POINTER(GUITHREADINFO)]
-
-
-def host_ime_korean(hwnd):
-    """호스트 창의 IME가 한글 모드인지. 알 수 없으면 None
-    최상위 창이 아니라 '키보드 포커스를 가진 창'의 IME를 봐야 정확하다.
-    (최상위 창으로 조회하면 크롬/Electron 등에서 항상 영어로 나옴)"""
-    tid = user32.GetWindowThreadProcessId(hwnd, None)
-    gti = GUITHREADINFO(cbSize=ctypes.sizeof(GUITHREADINFO))
-    if tid and user32.GetGUIThreadInfo(tid, ctypes.byref(gti)) and gti.hwndFocus:
-        hwnd = gti.hwndFocus
-    ime = imm32.ImmGetDefaultIMEWnd(hwnd)
-    if not ime:
-        return None
-    res = ctypes.c_size_t()
-    # WM_IME_CONTROL, IMC_GETCONVERSIONMODE, SMTO_ABORTIFHUNG
-    if not user32.SendMessageTimeoutW(ime, 0x283, 0x1, 0, 0x2, 30, ctypes.byref(res)):
-        return None
-    return bool(res.value & 1)  # IME_CMODE_NATIVE
 
 
 def mix(c1, c2, a):
@@ -186,12 +119,6 @@ class KeyViz:
         self.mouse_held = set()
         self.tokens = []                  # 기록: {"kind": "text", "units": [...]} / {"kind": "key", ...}
         self.caps = bool(user32.GetKeyState(0x14) & 1)
-        self.host_korean = {}             # 호스트 exe -> 한글 모드
-        self.ime_last = {}                # 호스트 exe -> 마지막 IME 조회값 (None = 실패)
-        self.ime_ok = {}                  # 호스트 exe -> IME 조회 신뢰 여부 (None = 아직 모름)
-        self._fg_hwnd = None
-        self.vm_korean = {}               # VM 창 제목 -> 한글 모드
-        self.ctx = ("host", "")           # 현재 입력 대상 ("host", exe) | ("vm", 창 제목)
         self.flash_gen = {}
         self.items = {}                   # vk / "mouse:X" -> [(shape, text)]
         self._resize = None
@@ -213,7 +140,6 @@ class KeyViz:
         c.bind("<Motion>", self.on_hover)
         c.bind("<Button-3>", lambda e: self.menu.tk_popup(e.x_root, e.y_root))
         c.bind("<Control-MouseWheel>", lambda e: self.set_scale(self.cfg["scale"] * (1.08 if e.delta > 0 else 1 / 1.08)))
-        c.tag_bind("badge", "<Double-Button-1>", lambda e: self.toggle_korean())
 
         self.root.geometry(f"+{self.cfg['x']}+{self.cfg['y']}")
         self.redraw()
@@ -224,7 +150,6 @@ class KeyViz:
         self.cap.start()
         self.root.after(10, self.poll)
         self.root.after(50, self.tick_history)
-        self.root.after(250, self.tick_context)
 
     # ================= 메뉴 / 설정 =================
     def build_menu(self):
@@ -233,7 +158,6 @@ class KeyViz:
         self.v_kb = tk.BooleanVar(value=self.cfg["show_kb"])
         self.v_mouse = tk.BooleanVar(value=self.cfg["show_mouse"])
         self.v_click = tk.BooleanVar(value=self.cfg["click_history"])
-        self.v_vm = tk.StringVar(value=self.cfg["vm_mode"])
         m.add_checkbutton(label="항상 위", variable=self.v_top, command=self.apply_menu)
         m.add_checkbutton(label="키보드 표시", variable=self.v_kb, command=self.apply_menu)
         m.add_checkbutton(label="마우스 표시", variable=self.v_mouse, command=self.apply_menu)
@@ -254,15 +178,6 @@ class KeyViz:
                            ("upper", "S  (대문자만)")):
             shm.add_radiobutton(label=label, variable=self.v_shift, value=val, command=self.apply_menu)
         m.add_cascade(label="Shift+글자 표시", menu=shm)
-        vm = tk.Menu(m, tearoff=0)
-        vm.add_radiobutton(label="자동 (VM 이름에 'win'이 있으면 한/영 키 따라감, 아니면 영어)",
-                           variable=self.v_vm, value="auto", command=self.apply_menu)
-        vm.add_radiobutton(label="항상 영어 (Linux 게스트)", variable=self.v_vm, value="english",
-                           command=self.apply_menu)
-        vm.add_radiobutton(label="한/영 키 따라감", variable=self.v_vm, value="toggle", command=self.apply_menu)
-        vm.add_separator()
-        vm.add_command(label="지금 VM 한/영 상태 뒤집기 (배지 더블클릭)", command=self.toggle_korean)
-        m.add_cascade(label="VM 한글 입력", menu=vm)
         m.add_separator()
         m.add_command(label="기록 지우기", command=self.clear_history)
         m.add_command(label="눌린 키 초기화", command=lambda: self.cap.release_all())
@@ -271,7 +186,7 @@ class KeyViz:
 
     def apply_menu(self):
         self.cfg.update(topmost=self.v_top.get(), show_kb=self.v_kb.get(), show_mouse=self.v_mouse.get(),
-                        click_history=self.v_click.get(), vm_mode=self.v_vm.get(),
+                        click_history=self.v_click.get(),
                         lines=self.v_lines.get(), shift_style=self.v_shift.get())
         self.root.attributes("-topmost", self.cfg["topmost"])
         self.redraw()
@@ -339,12 +254,6 @@ class KeyViz:
         width = max(x - g + pad, round(u * 15))
         hy = (top_h + round(u * 0.3)) if top_h else pad
         self.hist_box = (pad, hy, width - pad, hy + self.line_h * self.cfg["lines"])
-        bx = pad
-        self.badge_w = round(u * 0.85)
-        c.create_rectangle(bx, hy + 2, bx + self.badge_w, hy + self.line_h - 2, fill=BADGE_BG,
-                           outline="#666666", tags=("badge", "badge_box"))
-        c.create_text(bx + self.badge_w / 2, hy + self.line_h / 2, text="A", fill="#ffffff",
-                      font=self.font_badge, tags=("badge", "badge_text"))
         height = self.hist_box[3] + pad
         # 크기 조절 손잡이
         gs = round(u * 0.35)
@@ -361,7 +270,6 @@ class KeyViz:
             self.paint(vk, True)
         for b in self.mouse_held:
             self.paint("mouse:" + b, True)
-        self.update_badge()
         self.draw_history()
 
     def _rrect(self, x1, y1, x2, y2, r, **kw):
@@ -434,81 +342,6 @@ class KeyViz:
         self.paint(key, True)
         self.root.after(160, lambda: self.flash_gen.get(key) == n and self.paint(key, False))
 
-    # ================= 한/영 상태 =================
-    @staticmethod
-    def vm_is_windows(title):
-        # "Win11 - VMware Workstation" 처럼 VM 이름에 win 이 들어가면 Windows 게스트로 봄
-        t = title.lower().replace("vmware workstation", "").replace("vmware player", "")
-        return "win" in t
-
-    def korean_active(self):
-        kind, name = self.ctx
-        if kind == "host":
-            return self.host_korean.get(name, False)
-        mode = self.cfg["vm_mode"]
-        if mode == "english" or (mode == "auto" and not self.vm_is_windows(name)):
-            return False
-        return self.vm_korean.get(name, False)
-
-    def refresh_context(self):
-        """포그라운드 창을 확인하고, 호스트 창이면 IME 상태를 읽어 맞춘다."""
-        hwnd, exe, title = foreground()
-        if exe.startswith("vmware") or exe.startswith("vmplayer"):
-            self.ctx = ("vm", title)
-        elif hwnd and exe not in ("python.exe", "pythonw.exe"):
-            self.ctx = ("host", exe)
-            self._fg_hwnd = hwnd
-            q = host_ime_korean(hwnd)
-            prev = self.ime_last.get(exe)
-            if q is not None and prev is not None and q != prev:
-                self.ime_ok[exe] = True       # 조회값이 바뀌는 게 보이면 믿을 수 있는 앱
-            self.ime_last[exe] = q
-            # 조회가 믿을 만하면(또는 아직 모르면) 그 값을 쓰고, 안 맞는 앱이면 직접 추적한 값을 유지
-            if q is not None and self.ime_ok.get(exe) is not False:
-                self.host_korean[exe] = q
-
-    def toggle_korean(self):
-        kind, name = self.ctx
-        if kind == "vm":
-            self.vm_korean[name] = not self.vm_korean.get(name, False)
-        else:
-            self.host_korean[name] = not self.host_korean.get(name, False)
-        self.update_badge()
-
-    def on_hangul_key(self):
-        kind, name = self.ctx
-        if kind == "vm":
-            self.toggle_korean()
-            return
-        # 호스트: 일단 바로 뒤집어서 보여 주고, 잠시 뒤 IME 조회 결과로 확인
-        before = self.ime_last.get(name)
-        self.toggle_korean()
-
-        def verify():
-            if self.ctx != ("host", name):
-                return
-            after = host_ime_korean(self._fg_hwnd)
-            if before is None or after is None:
-                return
-            if after != before:
-                self.ime_ok[name] = True      # IME 조회가 제대로 동작하는 앱
-                self.host_korean[name] = after
-            else:
-                self.ime_ok[name] = False     # 조회값이 안 바뀜 -> 이 앱은 직접 추적
-            self.ime_last[name] = after
-            self.update_badge()
-        self.root.after(400, verify)
-
-    def update_badge(self):
-        k = self.korean_active()
-        self.canvas.itemconfigure("badge_text", text="한" if k else "A")
-        self.canvas.itemconfigure("badge_box", fill="#2f6fd6" if k else BADGE_BG)
-
-    def tick_context(self):
-        self.refresh_context()
-        self.update_badge()
-        self.root.after(250, self.tick_context)
-
     # ================= 입력 처리 =================
     def poll(self):
         try:
@@ -524,8 +357,7 @@ class KeyViz:
             pass
         if self.debug:
             cn = self.cap.counts
-            self.canvas.itemconfigure(self.dbg_id, text=f"hook {cn['hook']}  raw {cn['raw']}  {self.ctx[0]}:{self.ctx[1][:20]}"
-                                        f"  ime={self.ime_last.get(self.ctx[1])} ok={self.ime_ok.get(self.ctx[1])}")
+            self.canvas.itemconfigure(self.dbg_id, text=f"hook {cn['hook']}  raw {cn['raw']}")
         self.root.after(10, self.poll)
 
     def on_key(self, vk, down):
@@ -536,13 +368,7 @@ class KeyViz:
         self.held.add(vk)
         if vk == 0x14:
             self.caps = not self.caps
-        if vk == 0x15:   # 한/영 (Korean 101 Type A 설정이면 오른쪽 Alt가 이 키를 보냄)
-            self.refresh_context()
-            self.on_hangul_key()
-            self.add_key_token("한/영")
-            return
         if vk not in MODS:
-            self.refresh_context()
             self.add_history(vk)
 
     def on_mouse(self, btn, down):
@@ -576,8 +402,6 @@ class KeyViz:
                 units.pop()
                 if not units:
                     self.tokens.pop()
-                elif units[-1][0] == "j":
-                    units[-1] = (units[-1][0], units[-1][1], now)   # 조합 중인 글자 다시 밝게
                 return
             self.add_key_token("⌫")
             return
@@ -586,9 +410,7 @@ class KeyViz:
         if not combo:
             if 0x41 <= vk <= 0x5A:
                 letter = chr(vk).lower()
-                if self.korean_active() and not self.caps:
-                    unit = ("j", key_to_jamo(letter, shift), now)
-                elif shift:
+                if shift:
                     style = self.cfg["shift_style"]
                     if style == "badge":           # [Shift+S]
                         self.add_key_token("Shift+" + letter.upper())
@@ -623,20 +445,7 @@ class KeyViz:
     @staticmethod
     def text_chars(units):
         """units -> [(글자, 시각, 사용 unit 수)]"""
-        out, i = [], 0
-        while i < len(units):
-            if units[i][0] == "j":
-                j = i
-                while j < len(units) and units[j][0] == "j":
-                    j += 1
-                k = i
-                for ch, n in compose([x[1] for x in units[i:j]]):
-                    out.append((ch, max(x[2] for x in units[k:k + n]), n))
-                    k += n
-                i = j
-            else:
-                out.append((units[i][1], units[i][2], 1))
-                i += 1
+        out = [(u[1], u[2], 1) for u in units]
         # 단어(공백으로 구분) 단위로 같이 사라지도록 단어 안 글자들의 시각을 맞춤
         i = 0
         while i < len(out):
@@ -695,7 +504,6 @@ class KeyViz:
         hold, fade = self.cfg["hold"], self.cfg["fade"]
         bg = self.cfg["bg"]
         x0, y0, x1, _ = self.hist_box
-        x0 += self.badge_w + round(self.u * 0.25)
         maxw = x1 - x0
         lh = self.line_h
         bm = round(self.u * 0.12)     # 키 배지 좌우 여백
