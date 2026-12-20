@@ -32,7 +32,7 @@ CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "keyviz.j
 DEFAULTS = {
     "scale": 1.25, "x": 100, "y": 100, "topmost": True, "show_kb": True, "show_mouse": True,
     "click_history": False, "vm_mode": "auto", "bg": "#111111", "accent": "#ffcc33",
-    "hold": 3.0, "fade": 1.5, "lines": 5, "ralt_hangul": False,
+    "hold": 3.0, "fade": 2.0, "lines": 5, "ralt_hangul": False,
 }
 
 # ---------------- 키 배열 ----------------
@@ -570,6 +570,19 @@ class KeyViz:
             else:
                 out.append((units[i][1], units[i][2], 1))
                 i += 1
+        # 단어(공백으로 구분) 단위로 같이 사라지도록 단어 안 글자들의 시각을 맞춤
+        i = 0
+        while i < len(out):
+            if out[i][0] == " ":
+                i += 1
+                continue
+            j = i
+            while j < len(out) and out[j][0] != " ":
+                j += 1
+            t = max(x[1] for x in out[i:j])
+            for k in range(i, j):
+                out[k] = (out[k][0], t, out[k][2])
+            i = j
         return out
 
     def expire(self, now):
@@ -603,7 +616,7 @@ class KeyViz:
         if self.tokens or not self._hist_was_empty:
             self.expire(time.time())
             self.draw_history()
-        self.root.after(50, self.tick_history)
+        self.root.after(33, self.tick_history)   # ~30fps 로 부드럽게
 
     def draw_history(self):
         c = self.canvas
@@ -661,8 +674,8 @@ class KeyViz:
         for li, line in enumerate(lines[-self.cfg["lines"]:]):
             y = y0 + li * lh
             for kind, val, t, xx, w in line:
-                age = now - t
-                a = 1.0 if age <= hold else max(0.0, 1 - (age - hold) / fade)
+                p = min(1.0, max(0.0, (now - t - hold) / fade))
+                a = 1 - p * p * (3 - 2 * p)    # smoothstep: 천천히 시작해서 천천히 끝남
                 if a <= 0:
                     continue
                 if kind == "c":
