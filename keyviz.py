@@ -32,7 +32,7 @@ CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "keyviz.j
 DEFAULTS = {
     "scale": 1.25, "x": 100, "y": 100, "topmost": True, "show_kb": True, "show_mouse": True,
     "click_history": False, "vm_mode": "auto", "bg": "#111111", "accent": "#ffcc33",
-    "hold": 3.0, "fade": 2.0, "lines": 5, "ralt_hangul": False,
+    "hold": 3.0, "fade": 2.0, "lines": 5, "shift_style": "mark",
 }
 
 # ---------------- 키 배열 ----------------
@@ -171,9 +171,12 @@ class KeyViz:
         self.mouse_held = set()
         self.tokens = []                  # 기록: {"kind": "text", "units": [...]} / {"kind": "key", ...}
         self.caps = bool(user32.GetKeyState(0x14) & 1)
-        self.host_korean = False
+        self.host_korean = {}             # 호스트 exe -> 한글 모드
+        self.ime_last = {}                # 호스트 exe -> 마지막 IME 조회값 (None = 실패)
+        self.ime_ok = {}                  # 호스트 exe -> IME 조회 신뢰 여부 (None = 아직 모름)
+        self._fg_hwnd = None
         self.vm_korean = {}               # VM 창 제목 -> 한글 모드
-        self.ctx = ("host", "")           # 현재 입력 대상 ("host"|"vm", 창 제목)
+        self.ctx = ("host", "")           # 현재 입력 대상 ("host", exe) | ("vm", 창 제목)
         self.flash_gen = {}
         self.items = {}                   # vk / "mouse:X" -> [(shape, text)]
         self._resize = None
@@ -230,8 +233,14 @@ class KeyViz:
         for n in (1, 2, 3, 4, 5, 6, 7, 8):
             lm.add_radiobutton(label=f"{n}줄", variable=self.v_lines, value=n, command=self.apply_menu)
         m.add_cascade(label="기록 줄 수", menu=lm)
+        self.v_shift = tk.StringVar(value=self.cfg["shift_style"])
+        shm = tk.Menu(m, tearoff=0)
+        for val, label in (("mark", "⇧S  (Shift 표시 붙이기)"), ("badge", "[Shift+S]  (조합키처럼)"),
+                           ("upper", "S  (대문자만)")):
+            shm.add_radiobutton(label=label, variable=self.v_shift, value=val, command=self.apply_menu)
+        m.add_cascade(label="Shift+글자 표시", menu=shm)
         vm = tk.Menu(m, tearoff=0)
-        vm.add_radiobutton(label="자동 (창 제목에 Windows가 있으면 한/영 키 따라감, 아니면 영어)",
+        vm.add_radiobutton(label="자동 (VM 이름에 'win'이 있으면 한/영 키 따라감, 아니면 영어)",
                            variable=self.v_vm, value="auto", command=self.apply_menu)
         vm.add_radiobutton(label="항상 영어 (Linux 게스트)", variable=self.v_vm, value="english",
                            command=self.apply_menu)
@@ -248,7 +257,7 @@ class KeyViz:
     def apply_menu(self):
         self.cfg.update(topmost=self.v_top.get(), show_kb=self.v_kb.get(), show_mouse=self.v_mouse.get(),
                         click_history=self.v_click.get(), vm_mode=self.v_vm.get(),
-                        lines=self.v_lines.get())
+                        lines=self.v_lines.get(), shift_style=self.v_shift.get())
         self.root.attributes("-topmost", self.cfg["topmost"])
         self.redraw()
         self.save()
@@ -411,32 +420,66 @@ class KeyViz:
         self.root.after(160, lambda: self.flash_gen.get(key) == n and self.paint(key, False))
 
     # ================= 한/영 상태 =================
+    @staticmethod
+    def vm_is_windows(title):
+        # "Win11 - VMware Workstation" 처럼 VM 이름에 win 이 들어가면 Windows 게스트로 봄
+        t = title.lower().replace("vmware workstation", "").replace("vmware player", "")
+        return "win" in t
+
     def korean_active(self):
-        kind, title = self.ctx
+        kind, name = self.ctx
         if kind == "host":
-            return self.host_korean
+            return self.host_korean.get(name, False)
         mode = self.cfg["vm_mode"]
-        if mode == "english" or (mode == "auto" and "windows" not in title.lower()):
+        if mode == "english" or (mode == "auto" and not self.vm_is_windows(name)):
             return False
-        return self.vm_korean.get(title, False)
+        return self.vm_korean.get(name, False)
 
     def refresh_context(self):
+        """포그라운드 창을 확인하고, 호스트 창이면 IME 상태를 읽어 맞춘다."""
         hwnd, exe, title = foreground()
         if exe.startswith("vmware") or exe.startswith("vmplayer"):
             self.ctx = ("vm", title)
-        elif hwnd and exe != "python.exe" and exe != "pythonw.exe":
-            self.ctx = ("host", title)
-            k = host_ime_korean(hwnd)
-            if k is not None:
-                self.host_korean = k
+        elif hwnd and exe not in ("python.exe", "pythonw.exe"):
+            self.ctx = ("host", exe)
+            self._fg_hwnd = hwnd
+            q = host_ime_korean(hwnd)
+            self.ime_last[exe] = q
+            # 조회가 믿을 만하면(또는 아직 모르면) 그 값을 쓰고, 안 맞는 앱이면 직접 추적한 값을 유지
+            if q is not None and self.ime_ok.get(exe) is not False:
+                self.host_korean[exe] = q
 
     def toggle_korean(self):
-        kind, title = self.ctx
+        kind, name = self.ctx
         if kind == "vm":
-            self.vm_korean[title] = not self.vm_korean.get(title, False)
+            self.vm_korean[name] = not self.vm_korean.get(name, False)
         else:
-            self.host_korean = not self.host_korean
+            self.host_korean[name] = not self.host_korean.get(name, False)
         self.update_badge()
+
+    def on_hangul_key(self):
+        kind, name = self.ctx
+        if kind == "vm":
+            self.toggle_korean()
+            return
+        # 호스트: 일단 바로 뒤집어서 보여 주고, 잠시 뒤 IME 조회 결과로 확인
+        before = self.ime_last.get(name)
+        self.toggle_korean()
+
+        def verify():
+            if self.ctx != ("host", name):
+                return
+            after = host_ime_korean(self._fg_hwnd)
+            if before is None or after is None:
+                return
+            if after != before:
+                self.ime_ok[name] = True      # IME 조회가 제대로 동작하는 앱
+                self.host_korean[name] = after
+            else:
+                self.ime_ok[name] = False     # 조회값이 안 바뀜 -> 이 앱은 직접 추적
+            self.ime_last[name] = after
+            self.update_badge()
+        self.root.after(300, verify)
 
     def update_badge(self):
         k = self.korean_active()
@@ -463,7 +506,8 @@ class KeyViz:
             pass
         if self.debug:
             cn = self.cap.counts
-            self.canvas.itemconfigure(self.dbg_id, text=f"hook {cn['hook']}  raw {cn['raw']}  {self.ctx[0]}")
+            self.canvas.itemconfigure(self.dbg_id, text=f"hook {cn['hook']}  raw {cn['raw']}  {self.ctx[0]}:{self.ctx[1][:20]}"
+                                        f"  ime={self.ime_last.get(self.ctx[1])} ok={self.ime_ok.get(self.ctx[1])}")
         self.root.after(10, self.poll)
 
     def on_key(self, vk, down):
@@ -474,10 +518,9 @@ class KeyViz:
         self.held.add(vk)
         if vk == 0x14:
             self.caps = not self.caps
-        if vk == 0x15 or (vk == 0xA5 and self.cfg["ralt_hangul"]):
-            # 한/영: 호스트는 IME 상태를 직접 읽고, VM은 토글로 추적
-            if self.ctx[0] == "vm":
-                self.toggle_korean()
+        if vk == 0x15:   # 한/영 (Korean 101 Type A 설정이면 오른쪽 Alt가 이 키를 보냄)
+            self.refresh_context()
+            self.on_hangul_key()
             self.add_key_token("한/영")
             return
         if vk not in MODS:
@@ -499,8 +542,7 @@ class KeyViz:
             self.mouse_held.discard(btn)
 
     def mods_held(self):
-        names = {MODS[v] for v in self.held
-                 if v in MODS and not (v == 0xA5 and self.cfg["ralt_hangul"])}  # 오른쪽 Alt = 한/영
+        names = {MODS[v] for v in self.held if v in MODS}
         return [m for m in ("Ctrl", "Win", "Alt", "Shift") if m in names]
 
     # ================= 기록 =================
@@ -528,8 +570,15 @@ class KeyViz:
                 letter = chr(vk).lower()
                 if self.korean_active() and not self.caps:
                     unit = ("j", key_to_jamo(letter, shift), now)
+                elif shift:
+                    style = self.cfg["shift_style"]
+                    if style == "badge":           # [Shift+S]
+                        self.add_key_token("Shift+" + letter.upper())
+                        return
+                    up = letter if self.caps else letter.upper()
+                    unit = ("c", "⇧" + up if style == "mark" else up, now)   # ⇧S / S
                 else:
-                    unit = ("c", letter.upper() if shift != self.caps else letter, now)
+                    unit = ("c", letter.upper() if self.caps else letter, now)
             elif 0x30 <= vk <= 0x39:
                 unit = ("c", SHIFT_DIGITS[chr(vk)] if shift else chr(vk), now)
             elif vk in SYM:
