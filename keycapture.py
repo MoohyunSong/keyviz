@@ -46,7 +46,7 @@ RAW_BTN = [(0x0001, "L", True), (0x0002, "L", False), (0x0004, "R", True), (0x00
 RI_MOUSE_WHEEL, RI_MOUSE_HWHEEL = 0x0400, 0x0800
 
 REHOOK_TIMER_ID = 1
-REHOOK_INTERVAL_MS = 1000
+REHOOK_INTERVAL_MS = 100   # VMware가 자기 훅을 다시 걸어도 금방 우리 훅이 다시 맨 앞으로
 WHEEL_DEDUP_SEC = 0.03
 
 
@@ -141,27 +141,33 @@ def _normalize_raw(vk, make, flags):
 
 
 class KeyCapture:
-    def __init__(self, on_key, on_mouse=None, use_hook=True, use_raw=True, use_mouse=True):
+    def __init__(self, on_key, on_mouse=None, use_hook=True, use_raw=True, use_mouse=True,
+                 use_raw_mouse=False, rehook_ms=REHOOK_INTERVAL_MS):
         self.on_key = on_key
         self.on_mouse = on_mouse
         self.use_hook = use_hook
         self.use_raw = use_raw
         self.use_mouse = use_mouse and on_mouse is not None
+        # Raw Input 마우스는 이동할 때마다 WM_INPUT 이 와서 부담이 커서 기본은 끔 (LL 훅만 사용)
+        self.use_raw_mouse = use_raw_mouse
+        self.rehook_ms = rehook_ms
         self.pressed = set()          # 눌린 키 vk
         self.mouse_pressed = set()    # 눌린 마우스 버튼
         self._wheel_last = {}         # 방향 -> (time, source)
         self.counts = {"hook": 0, "raw": 0}
         self._lock = threading.Lock()
-        self._khook = None
-        self._mhook = None
-        self._hwnd = None
-        self._thread = None
-        self._ready = threading.Event()
+        # 키보드와 마우스는 스레드를 따로 쓴다.
+        # 마우스 이동 이벤트가 폭주해도(VMware가 마우스를 잡고 있을 때 등) 키보드 처리가 밀리지 않게.
+        self._hooks = {"kb": None, "mouse": None}
+        self._hwnds = {}
+        self._threads = []
+        self._ready = {"kb": threading.Event(), "mouse": threading.Event()}
         self._rawbuf = ctypes.create_string_buffer(ctypes.sizeof(RAWINPUT) + 16)
         # 콜백 객체가 GC되지 않도록 붙잡아 둔다
         self._kproc = HOOKPROC(self._on_khook)
         self._mproc = HOOKPROC(self._on_mhook)
-        self._wnd_proc = WNDPROC(self._on_wnd)
+        self._wnd_procs = {k: WNDPROC(lambda h, m, w, l, k=k: self._on_wnd(k, h, m, w, l))
+                           for k in ("kb", "mouse")}
 
     # ---- 공통 처리 (중복 제거) ----
     def _emit_key(self, vk, down, source):
@@ -227,27 +233,23 @@ class KeyCapture:
                     self._emit_mouse("X1" if hi == 1 else "X2", wparam == WM_XBUTTONDOWN, "hook")
         return user32.CallNextHookEx(None, code, wparam, lparam)
 
-    def _install_hooks(self):
+    def _install_hook(self, kind):
+        """훅을 새로 걸고 이전 훅을 푼다 -> 항상 훅 체인 맨 앞에 위치"""
         hmod = kernel32.GetModuleHandleW(None)
-        new = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._kproc, hmod, 0)
+        hid, proc = (WH_KEYBOARD_LL, self._kproc) if kind == "kb" else (WH_MOUSE_LL, self._mproc)
+        new = user32.SetWindowsHookExW(hid, proc, hmod, 0)
         if new:
-            old, self._khook = self._khook, new
+            old, self._hooks[kind] = self._hooks[kind], new
             if old:
                 user32.UnhookWindowsHookEx(old)
-        if self.use_mouse:
-            new = user32.SetWindowsHookExW(WH_MOUSE_LL, self._mproc, hmod, 0)
-            if new:
-                old, self._mhook = self._mhook, new
-                if old:
-                    user32.UnhookWindowsHookEx(old)
 
     # ---- Raw Input / 메시지 처리 ----
-    def _on_wnd(self, hwnd, msg, wparam, lparam):
+    def _on_wnd(self, kind, hwnd, msg, wparam, lparam):
         if msg == WM_INPUT:
             self._read_raw(lparam)
             return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
         if msg == WM_TIMER and wparam == REHOOK_TIMER_ID:
-            self._install_hooks()
+            self._install_hook(kind)
             return 0
         if msg == WM_CLOSE:
             user32.DestroyWindow(hwnd)
@@ -282,48 +284,52 @@ class KeyCapture:
             if f & RI_MOUSE_HWHEEL and m.usButtonData:
                 self._emit_mouse("WR" if m.usButtonData > 0 else "WL", True, "raw")
 
-    def _run(self):
+    def _run(self, kind):
         hinst = kernel32.GetModuleHandleW(None)
         wc = WNDCLASSW()
-        wc.lpfnWndProc = self._wnd_proc
+        wc.lpfnWndProc = self._wnd_procs[kind]
         wc.hInstance = hinst
-        wc.lpszClassName = "KeyVizCaptureWindow"
+        wc.lpszClassName = "KeyVizCapture_" + kind
         user32.RegisterClassW(ctypes.byref(wc))
         # 보이지 않는 일반 최상위 창 (INPUTSINK는 HWND_MESSAGE 창에서 불안정할 수 있음)
-        self._hwnd = user32.CreateWindowExW(0, wc.lpszClassName, "KeyVizCapture", 0,
-                                            0, 0, 0, 0, None, None, hinst, None)
-        if self.use_raw:
-            devs = [RAWINPUTDEVICE(0x01, 0x06, RIDEV_INPUTSINK, self._hwnd)]       # 키보드
-            if self.use_mouse:
-                devs.append(RAWINPUTDEVICE(0x01, 0x02, RIDEV_INPUTSINK, self._hwnd))  # 마우스
-            arr = (RAWINPUTDEVICE * len(devs))(*devs)
-            if not user32.RegisterRawInputDevices(arr, len(devs), ctypes.sizeof(RAWINPUTDEVICE)):
-                print("RegisterRawInputDevices 실패:", ctypes.get_last_error())
+        hwnd = user32.CreateWindowExW(0, wc.lpszClassName, wc.lpszClassName, 0,
+                                      0, 0, 0, 0, None, None, hinst, None)
+        self._hwnds[kind] = hwnd
+        raw = None
+        if kind == "kb" and self.use_raw:
+            raw = RAWINPUTDEVICE(0x01, 0x06, RIDEV_INPUTSINK, hwnd)       # 키보드
+        elif kind == "mouse" and self.use_raw and self.use_raw_mouse:
+            raw = RAWINPUTDEVICE(0x01, 0x02, RIDEV_INPUTSINK, hwnd)       # 마우스
+        if raw and not user32.RegisterRawInputDevices(ctypes.byref(raw), 1, ctypes.sizeof(RAWINPUTDEVICE)):
+            print("RegisterRawInputDevices 실패:", ctypes.get_last_error())
         if self.use_hook:
-            self._install_hooks()
-            user32.SetTimer(self._hwnd, REHOOK_TIMER_ID, REHOOK_INTERVAL_MS, None)
-        self._ready.set()
+            self._install_hook(kind)
+            user32.SetTimer(hwnd, REHOOK_TIMER_ID, self.rehook_ms, None)
+        self._ready[kind].set()
 
         msg = wt.MSG()
         while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
             user32.TranslateMessage(ctypes.byref(msg))
             user32.DispatchMessageW(ctypes.byref(msg))
 
-        for h in (self._khook, self._mhook):
-            if h:
-                user32.UnhookWindowsHookEx(h)
-        self._khook = self._mhook = None
+        if self._hooks[kind]:
+            user32.UnhookWindowsHookEx(self._hooks[kind])
+            self._hooks[kind] = None
 
     def start(self):
-        self._thread = threading.Thread(target=self._run, name="KeyCapture", daemon=True)
-        self._thread.start()
-        self._ready.wait(5)
+        kinds = ["kb"] + (["mouse"] if self.use_mouse else [])
+        for kind in kinds:
+            t = threading.Thread(target=self._run, args=(kind,), name="KeyCapture-" + kind, daemon=True)
+            t.start()
+            self._threads.append(t)
+        for kind in kinds:
+            self._ready[kind].wait(5)
 
     def stop(self):
-        if self._hwnd:
-            user32.PostMessageW(self._hwnd, WM_CLOSE, 0, 0)
-        if self._thread:
-            self._thread.join(2)
+        for hwnd in self._hwnds.values():
+            user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+        for t in self._threads:
+            t.join(2)
 
     def release_all(self):
         with self._lock:

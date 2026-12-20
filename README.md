@@ -23,6 +23,8 @@ python keyviz.py
 | `--accent "#ffcc33"` | 눌린 키 색 |
 | `--scale 1.5` | 크기 배율 |
 | `--debug` | 입력이 어느 경로(hook/raw)로 들어왔는지 표시 |
+| `--no-elevate` | VMware 때문에 권한을 올려 다시 실행하는 것을 끔 |
+| `--rehook-ms 100` | LL 훅 재설치 주기 (ms) |
 
 ## 조작
 
@@ -32,14 +34,28 @@ python keyviz.py
 
 설정은 `keyviz.json`에 저장됩니다.
 
+## 실행하면 UAC 창이 떠요
+
+VMware의 VM 화면(`vmware-vmx.exe`의 `MKSEmbedded` 창)은 **System 무결성 수준**으로 실행됩니다.
+Windows(UIPI)는 더 높은 수준의 창으로 가는 입력을 낮은 수준 프로그램의 훅/Raw Input에 넘겨주지 않기 때문에,
+일반 권한은 물론 관리자 권한으로도 VM 안 입력을 볼 수 없습니다. (NohBoard 등이 VM 입력을 못 보는 이유)
+
+그래서 KeyViz는 시작할 때 VM 화면 프로세스의 권한을 확인하고, 자기보다 높으면 다음 순서로 다시 실행합니다.
+
+1. 일반 → 관리자: UAC 확인 창 (승인 필요)
+2. 관리자 → System: 같은 로그인 세션의 `winlogon.exe` 토큰으로 KeyViz를 다시 실행 (추가 확인 없음)
+
+시스템 설정이나 예약 작업 등은 아무것도 등록하지 않고, 그 실행에만 적용됩니다.
+VMware가 꺼져 있으면 일반 권한으로 그냥 실행됩니다.
+
 ## VMware 입력을 어떻게 잡나요?
 
 VMware는 창에 포커스가 있을 때 자체 저수준 훅으로 입력을 가로챕니다. KeyViz는 두 경로를 같이 씁니다.
 
 1. **Raw Input (`RIDEV_INPUTSINK`)**: 백그라운드에서도 장치 입력을 받습니다.
-2. **`WH_KEYBOARD_LL` / `WH_MOUSE_LL` 훅을 1초마다 재설치**: LL 훅은 나중에 설치된 것이 먼저 호출되므로 항상 VMware보다 먼저 입력을 봅니다.
+2. **`WH_KEYBOARD_LL` / `WH_MOUSE_LL` 훅을 주기적으로 재설치**: LL 훅은 나중에 설치된 것이 먼저 호출되므로 항상 VMware보다 먼저 입력을 봅니다.
 
-두 경로에서 같은 입력이 중복으로 들어오는 건 자동으로 걸러집니다.
+두 경로에서 같은 입력이 중복으로 들어오는 건 자동으로 걸러집니다. 키보드와 마우스는 스레드를 따로 써서, 마우스 이벤트가 몰려도 키 입력 처리가 밀리지 않습니다.
 
 > VM 설정의 **Enhanced virtual keyboard**가 켜져 있으면 키가 Windows 입력 경로를 거치지 않아서 잡을 수 없습니다. 끄고 사용하세요.
 

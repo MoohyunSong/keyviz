@@ -15,6 +15,8 @@ import ctypes
 import json
 import os
 import queue
+import subprocess
+import sys
 import time
 import tkinter as tk
 import tkinter.font as tkfont
@@ -93,6 +95,157 @@ FONT = "Segoe UI"   # 맑은 고딕은 백슬래시를 원화 기호로 그림
 user32 = ctypes.windll.user32
 
 
+# ---------------- 관리자 권한 ----------------
+# VMware 의 VM 화면(vmware-vmx.exe)은 높은 무결성 수준(관리자급)으로 돈다.
+# Windows(UIPI)는 그런 창으로 가는 입력을 일반 권한 프로그램의 훅/Raw Input 에 넘겨주지 않으므로,
+# VM 안 입력을 보려면 KeyViz 도 관리자 권한으로 실행해야 한다.
+def is_admin():
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def _integrity_level(pid):
+    """프로세스 무결성 수준 (0x2000 보통, 0x3000 높음). 열 수 없으면 None"""
+    k, a = ctypes.windll.kernel32, ctypes.windll.advapi32
+    k.OpenProcess.restype = ctypes.c_void_p
+    a.GetSidSubAuthorityCount.restype = ctypes.POINTER(ctypes.c_ubyte)
+    a.GetSidSubAuthority.restype = ctypes.POINTER(ctypes.c_ulong)
+    h = k.OpenProcess(0x1000, False, pid)
+    if not h:
+        return None
+    try:
+        tok = ctypes.c_void_p()
+        if not a.OpenProcessToken(ctypes.c_void_p(h), 0x0008, ctypes.byref(tok)):
+            return None
+        buf = ctypes.create_string_buffer(64)
+        n = ctypes.c_ulong()
+        if not a.GetTokenInformation(tok, 25, buf, 64, ctypes.byref(n)):   # TokenIntegrityLevel
+            return None
+        sid = ctypes.c_void_p(ctypes.cast(buf, ctypes.POINTER(ctypes.c_void_p))[0])
+        return a.GetSidSubAuthority(sid, a.GetSidSubAuthorityCount(sid)[0] - 1)[0]
+    finally:
+        k.CloseHandle(ctypes.c_void_p(h))
+
+
+def _pids(image):
+    try:
+        out = subprocess.run(["tasklist", "/fi", f"imagename eq {image}", "/fo", "csv", "/nh"],
+                             capture_output=True, text=True, creationflags=0x08000000).stdout
+    except OSError:
+        return []
+    pids = []
+    for line in out.splitlines():
+        parts = [x.strip('"') for x in line.split('","')]
+        if len(parts) > 1 and parts[1].isdigit():
+            pids.append(int(parts[1]))
+    return pids
+
+
+def vmware_level():
+    """실행 중인 VM 화면 프로세스(vmware-vmx)의 가장 높은 무결성 수준. 없으면 0"""
+    top = 0
+    for pid in _pids("vmware-vmx.exe"):
+        lvl = _integrity_level(pid)
+        top = max(top, 0x4000 if lvl is None else lvl)   # 못 열면 System 으로 간주
+    return top
+
+
+def relaunch_as_system(debug):
+    """관리자 권한 상태에서, 같은 로그인 세션의 winlogon.exe(System) 토큰으로 자신을 다시 실행.
+    VMware VM 화면이 System 무결성 수준이라 관리자(High)로도 입력이 안 보일 때 필요하다.
+    시스템 설정은 바꾸지 않고, 이번 실행에만 적용된다."""
+    k, a = ctypes.windll.kernel32, ctypes.windll.advapi32
+    k.GetCurrentProcess.restype = ctypes.c_void_p
+    k.OpenProcess.restype = ctypes.c_void_p
+
+    class LUID_AND_ATTR(ctypes.Structure):
+        _fields_ = [("Luid", ctypes.c_int64), ("Attributes", ctypes.c_ulong)]
+
+    class TOKEN_PRIVS(ctypes.Structure):
+        _fields_ = [("Count", ctypes.c_ulong), ("Priv", LUID_AND_ATTR)]
+
+    # SeDebugPrivilege 켜기 (winlogon 토큰을 열기 위해)
+    me = ctypes.c_void_p()
+    if not a.OpenProcessToken(ctypes.c_void_p(k.GetCurrentProcess()), 0x0028, ctypes.byref(me)):
+        return False
+    luid = ctypes.c_int64()
+    a.LookupPrivilegeValueW(None, "SeDebugPrivilege", ctypes.byref(luid))
+    tp = TOKEN_PRIVS(1, LUID_AND_ATTR(luid.value, 0x2))
+    a.AdjustTokenPrivileges(me, False, ctypes.byref(tp), 0, None, None)
+
+    my_sess = ctypes.c_ulong()
+    k.ProcessIdToSessionId(os.getpid(), ctypes.byref(my_sess))
+    token = None
+    for pid in _pids("winlogon.exe"):
+        sess = ctypes.c_ulong()
+        if not k.ProcessIdToSessionId(pid, ctypes.byref(sess)) or sess.value != my_sess.value:
+            continue
+        h = k.OpenProcess(0x1000, False, pid)
+        if not h:
+            continue
+        t = ctypes.c_void_p()
+        ok = a.OpenProcessToken(ctypes.c_void_p(h), 0x000B, ctypes.byref(t))   # DUPLICATE|ASSIGN|QUERY
+        k.CloseHandle(ctypes.c_void_p(h))
+        if not ok:
+            continue
+        dup = ctypes.c_void_p()
+        # MAXIMUM_ALLOWED, SecurityImpersonation, TokenPrimary
+        if a.DuplicateTokenEx(t, 0x02000000, None, 2, 1, ctypes.byref(dup)):
+            token = dup
+            break
+    if token is None:
+        print("System 토큰을 얻지 못함 (err %d)" % ctypes.GetLastError())
+        return False
+
+    class STARTUPINFOW(ctypes.Structure):
+        _fields_ = [("cb", ctypes.c_ulong), ("lpReserved", ctypes.c_wchar_p), ("lpDesktop", ctypes.c_wchar_p),
+                    ("lpTitle", ctypes.c_wchar_p), ("dwX", ctypes.c_ulong), ("dwY", ctypes.c_ulong),
+                    ("dwXSize", ctypes.c_ulong), ("dwYSize", ctypes.c_ulong), ("dwXCountChars", ctypes.c_ulong),
+                    ("dwYCountChars", ctypes.c_ulong), ("dwFillAttribute", ctypes.c_ulong),
+                    ("dwFlags", ctypes.c_ulong), ("wShowWindow", ctypes.c_ushort), ("cbReserved2", ctypes.c_ushort),
+                    ("lpReserved2", ctypes.c_void_p), ("hStdInput", ctypes.c_void_p),
+                    ("hStdOutput", ctypes.c_void_p), ("hStdError", ctypes.c_void_p)]
+
+    class PROCESS_INFORMATION(ctypes.Structure):
+        _fields_ = [("hProcess", ctypes.c_void_p), ("hThread", ctypes.c_void_p),
+                    ("dwProcessId", ctypes.c_ulong), ("dwThreadId", ctypes.c_ulong)]
+
+    exe = sys.executable
+    if not debug:
+        w = os.path.join(os.path.dirname(exe), "pythonw.exe")
+        if os.path.exists(w):
+            exe = w
+    here = os.path.dirname(os.path.abspath(__file__))
+    # -E -s: 환경변수/사용자 site-packages 무시 (System 권한으로 엉뚱한 코드를 읽지 않게)
+    cmd = subprocess.list2cmdline([exe, "-E", "-s", os.path.abspath(__file__)] + sys.argv[1:] + ["--no-elevate"])
+    si = STARTUPINFOW(cb=ctypes.sizeof(STARTUPINFOW), lpDesktop="winsta0\\default")
+    pi = PROCESS_INFORMATION()
+    flags = 0x00000010 if debug else 0x08000000   # CREATE_NEW_CONSOLE / CREATE_NO_WINDOW
+    ok = a.CreateProcessWithTokenW(token, 0, exe, ctypes.create_unicode_buffer(cmd), flags, None, here,
+                                   ctypes.byref(si), ctypes.byref(pi))
+    if not ok:
+        print("System 권한 실행 실패 (err %d)" % ctypes.GetLastError())
+        return False
+    k.CloseHandle(ctypes.c_void_p(pi.hProcess))
+    k.CloseHandle(ctypes.c_void_p(pi.hThread))
+    return True
+
+
+def relaunch_as_admin(debug):
+    """UAC 창을 띄워 관리자 권한으로 다시 실행. 성공하면 True"""
+    exe = sys.executable
+    if not debug:   # 콘솔 창 없이
+        w = os.path.join(os.path.dirname(exe), "pythonw.exe")
+        if os.path.exists(w):
+            exe = w
+    params = subprocess.list2cmdline([os.path.abspath(__file__)] + sys.argv[1:])
+    r = ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, params,
+                                            os.path.dirname(os.path.abspath(__file__)), 1)
+    return r > 32
+
+
 def mix(c1, c2, a):
     """a=1 -> c1, a=0 -> c2"""
     r1, g1, b1 = int(c1[1:3], 16), int(c1[3:5], 16), int(c1[5:7], 16)
@@ -146,7 +299,8 @@ class KeyViz:
 
         self.cap = KeyCapture(lambda vk, d, s: self.q.put(("k", vk, d, s)),
                               lambda b, d, s: self.q.put(("m", b, d, s)),
-                              use_hook=not args.no_hook, use_raw=not args.no_raw)
+                              use_hook=not args.no_hook, use_raw=not args.no_raw,
+                              rehook_ms=args.rehook_ms)
         self.cap.start()
         self.root.after(10, self.poll)
         self.root.after(50, self.tick_history)
@@ -614,7 +768,26 @@ def main():
     p.add_argument("--debug", action="store_true")
     p.add_argument("--no-hook", action="store_true", help="LL 훅 끄기 (Raw Input만)")
     p.add_argument("--no-raw", action="store_true", help="Raw Input 끄기 (훅만)")
-    KeyViz(p.parse_args()).run()
+    p.add_argument("--rehook-ms", type=int, default=100, help="LL 훅 재설치 주기(ms)")
+    p.add_argument("--no-elevate", action="store_true",
+                   help="VMware 가 관리자 권한으로 돌아도 관리자 권한으로 다시 실행하지 않음")
+    args = p.parse_args()
+    if not args.no_elevate:
+        need = vmware_level()
+        mine = _integrity_level(os.getpid()) or 0x2000
+        if need > mine:
+            # VM 화면(vmware-vmx)보다 권한이 낮으면 VM 안 입력이 안 보임
+            #  1) 일반 -> 관리자 (UAC 확인)   2) 관리자 -> System (추가 확인 없음)
+            if not is_admin():
+                print("VM 화면이 더 높은 권한으로 실행 중 -> 관리자 권한으로 다시 실행합니다 (UAC).")
+                if relaunch_as_admin(args.debug):
+                    return
+                print("관리자 권한 실행이 취소됨 -> VM 안 입력은 표시되지 않을 수 있습니다.")
+            else:
+                print("VM 화면이 System 권한 -> KeyViz 를 System 권한으로 다시 실행합니다.")
+                if relaunch_as_system(args.debug):
+                    return
+    KeyViz(args).run()
 
 
 if __name__ == "__main__":
