@@ -273,6 +273,8 @@ class KeyViz:
         self.tokens = []                  # 기록: {"kind": "text", "units": [...]} / {"kind": "key", ...}
         self.caps = bool(user32.GetKeyState(0x14) & 1)
         self.flash_gen = {}
+        self.chord = set()                # 지금 눌려 있는 수식키 조합
+        self.chord_used = False           # 그 사이 다른 키/클릭이 있었는지
         self.items = {}                   # vk / "mouse:X" -> [(shape, text)]
         self._resize = None
         self._redraw_pending = False
@@ -518,15 +520,31 @@ class KeyViz:
         self.paint(vk, down)
         if not down:
             self.held.discard(vk)
+            if vk in MODS:
+                self.end_chord()
             return
         self.held.add(vk)
         if vk == 0x14:
             self.caps = not self.caps
-        if vk not in MODS:
+        if vk in MODS:
+            self.chord.add(MODS[vk])
+        else:
+            self.chord_used = True
             self.add_history(vk)
+
+    def end_chord(self):
+        """수식키만 눌렀다 뗀 조합(Ctrl+Alt, Ctrl+Shift, Win 등)을 단축키로 기록"""
+        if any(v in MODS for v in self.held):
+            return   # 아직 눌린 수식키가 있음
+        chord, used = self.chord, self.chord_used
+        self.chord, self.chord_used = set(), False
+        if not used and (len(chord) >= 2 or chord == {"Win"}):
+            self.add_key_token("+".join(m for m in ("Ctrl", "Win", "Alt", "Shift") if m in chord))
 
     def on_mouse(self, btn, down):
         key = "mouse:" + btn
+        if self.chord:
+            self.chord_used = True   # Ctrl+클릭, Ctrl+휠 등은 수식키 단독 조합이 아님
         if btn[0] == "W":
             self.flash(key)
             return
